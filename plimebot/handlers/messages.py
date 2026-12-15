@@ -122,6 +122,12 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await finish_newproject_wizard(update, context, update.message.text.strip())
         return
 
+    if context.user_data.get("pending_commit_edit"):
+        from plimebot.handlers.commands import execute_pending_commit
+
+        await execute_pending_commit(update, context, update.message.text.strip())
+        return
+
     prompt = update.message.text
     config.logger.info("Received prompt: %s", prompt[:120])
     await run_prompt_with_progress(update, prompt)

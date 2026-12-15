@@ -13,6 +13,7 @@ from plimebot.handlers.commands import (
     handle_apk,
     handle_branch,
     handle_commit,
+    handle_commit_callback,
     handle_diff,
     handle_flutter_reload,
     handle_getfile,
@@ -132,6 +133,7 @@ def main() -> None:
     app.add_handler(CommandHandler("screenshot", handle_screenshot))
     app.add_handler(CommandHandler("diff", handle_diff))
     app.add_handler(CommandHandler("commit", handle_commit))
+    app.add_handler(CallbackQueryHandler(handle_commit_callback, pattern=r"^commit:"))
     app.add_handler(CommandHandler("push", handle_push))
     app.add_handler(CommandHandler("branch", handle_branch))
     app.add_handler(CommandHandler("undo", handle_undo))

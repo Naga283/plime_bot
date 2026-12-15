@@ -521,8 +521,39 @@ async def handle_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     )
 
 
+async def _get_file_diff(rel_path: str) -> str:
+    """Return git diff for a single file (or its content if new/untracked)."""
+    res = await asyncio.to_thread(
+        subprocess.run,
+        ["git", "diff", "HEAD", "--", rel_path],
+        cwd=state.workspace,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    out = security.redact_secrets((res.stdout or "").strip())
+    if out:
+        return out
+    try:
+        target = tools.safe_path(rel_path)
+        if target.is_file():
+            lines = target.read_text(encoding="utf-8", errors="replace").splitlines()[:80]
+            return security.redact_secrets(f"(New file: {rel_path})\n" + "\n".join(lines))
+    except Exception:
+        pass
+    return f"No diff found for {rel_path}."
+
+
 async def handle_diff(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_user.id != config.ALLOWED_USER_ID:
+        return
+
+    if context.args:
+        rel_path = " ".join(context.args).strip()
+        output = await _get_file_diff(rel_path)
+        if len(output) > 3900:
+            output = output[:3900] + "\n... (truncated)"
+        await update.message.reply_text(output)
         return
 
     result = await asyncio.to_thread(
@@ -627,33 +658,176 @@ async def handle_getfile(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await update.message.reply_document(document=f, filename=target.name)
 
 
+def _run_git_commit(msg: str) -> subprocess.CompletedProcess:
+    add = subprocess.run(
+        ["git", "add", "-A"],
+        cwd=state.workspace,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    if add.returncode != 0:
+        return add
+    return subprocess.run(
+        ["git", "commit", "-m", msg],
+        cwd=state.workspace,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+
+
+async def execute_pending_commit(update: Update, context: ContextTypes.DEFAULT_TYPE, msg: str) -> None:
+    context.user_data.pop("pending_commit", None)
+    context.user_data.pop("pending_commit_edit", None)
+    result = await asyncio.to_thread(_run_git_commit, msg)
+    out = security.redact_secrets((result.stdout or result.stderr or "").strip()) or "(No output)"
+    await update.effective_message.reply_text(out[:3500])
+
+
+def _parse_git_files(status_out: str, numstat_out: str) -> tuple[str, list[str]]:
+    """Format git status + numstat into readable per-file lines and return file paths."""
+    stats: dict[str, tuple[str, str]] = {}
+    for line in numstat_out.splitlines():
+        parts = line.split("\t")
+        if len(parts) == 3:
+            stats[parts[2]] = (parts[0], parts[1])
+
+    labels = {"M": "Modified", "A": "Added", "D": "Deleted", "R": "Renamed", "??": "New"}
+    formatted: list[str] = []
+    paths: list[str] = []
+    for line in status_out.splitlines():
+        if len(line) < 4:
+            continue
+        code = line[:2].strip()
+        path = line[3:].strip().strip('"')
+        paths.append(path)
+        tag = labels.get(code, code or "Changed")
+        if path in stats:
+            added, removed = stats[path]
+            formatted.append(f"- [{tag}] {path} (+{added}/-{removed})")
+        else:
+            formatted.append(f"- [{tag}] {path}")
+    return "\n".join(formatted[:25]), paths[:10]
+
+
 async def handle_commit(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_user.id != config.ALLOWED_USER_ID:
         return
 
-    msg = " ".join(context.args).strip() if context.args else "Update from Plimebot"
+    status_res = await asyncio.to_thread(
+        subprocess.run,
+        ["git", "status", "--short"],
+        cwd=state.workspace,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    files_text = (status_res.stdout or "").strip()
+    if not files_text:
+        await update.message.reply_text("Nothing to commit (working tree is clean).")
+        return
 
-    def _git_commit() -> subprocess.CompletedProcess:
-        add = subprocess.run(
-            ["git", "add", "-A"],
-            cwd=state.workspace,
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-        if add.returncode != 0:
-            return add
-        return subprocess.run(
-            ["git", "commit", "-m", msg],
-            cwd=state.workspace,
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
+    numstat_res = await asyncio.to_thread(
+        subprocess.run,
+        ["git", "diff", "--numstat", "HEAD"],
+        cwd=state.workspace,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    readable_files, file_paths = _parse_git_files(files_text, (numstat_res.stdout or "").strip())
 
-    result = await asyncio.to_thread(_git_commit)
-    out = (result.stdout or result.stderr or "").strip() or "(No output)"
-    await update.message.reply_text(out[:3500])
+    diff_res = await asyncio.to_thread(
+        subprocess.run,
+        ["git", "diff", "HEAD"],
+        cwd=state.workspace,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    diff_text = security.redact_secrets((diff_res.stdout or "").strip())
+
+    status_msg = await update.message.reply_text("Summarizing changes...")
+    summary_text, ai_msg = await asyncio.to_thread(
+        agent.generate_commit_details, readable_files, diff_text
+    )
+    try:
+        await status_msg.delete()
+    except Exception:
+        pass
+
+    suggested = " ".join(context.args).strip() if context.args else ai_msg
+    context.user_data["pending_commit"] = suggested
+    context.user_data["pending_commit_files"] = file_paths
+    context.user_data.pop("pending_commit_edit", None)
+
+    file_buttons = [
+        InlineKeyboardButton(f"Diff: {Path(p).name}", callback_data=f"commit:file:{idx}")
+        for idx, p in enumerate(file_paths[:6])
+    ]
+    kb = [file_buttons[i : i + 2] for i in range(0, len(file_buttons), 2)]
+    kb.append([
+        InlineKeyboardButton("Confirm & Commit", callback_data="commit:yes"),
+        InlineKeyboardButton("Edit Message", callback_data="commit:edit"),
+        InlineKeyboardButton("Cancel", callback_data="commit:cancel"),
+    ])
+    await update.message.reply_text(
+        f"Files to commit:\n{readable_files}\n\n"
+        f"What changed:\n{summary_text}\n\n"
+        f"Proposed commit message:\n{suggested}",
+        reply_markup=InlineKeyboardMarkup(kb),
+    )
+
+
+async def handle_commit_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if not query or update.effective_user.id != config.ALLOWED_USER_ID:
+        return
+
+    await query.answer()
+    data = query.data or ""
+    if data.startswith("commit:file:"):
+        files = context.user_data.get("pending_commit_files") or []
+        try:
+            idx = int(data.split(":", 2)[2])
+            rel_path = files[idx]
+        except (ValueError, IndexError):
+            await query.message.reply_text("File list expired. Send /commit again.")
+            return
+        file_diff = await _get_file_diff(rel_path)
+        if len(file_diff) > 3800:
+            file_diff = file_diff[:3800] + "\n... (truncated)"
+        await query.message.reply_text(f"Diff for {rel_path}:\n\n{file_diff}")
+        return
+
+    action = data.split(":", 1)[1]
+    if action == "cancel":
+        context.user_data.pop("pending_commit", None)
+        context.user_data.pop("pending_commit_files", None)
+        context.user_data.pop("pending_commit_edit", None)
+        await query.edit_message_text("Commit cancelled.")
+        return
+
+    msg = context.user_data.get("pending_commit")
+    if not msg:
+        await query.edit_message_text("No pending commit. Send /commit again.")
+        return
+
+    if action == "edit":
+        context.user_data["pending_commit_edit"] = True
+        await query.edit_message_text(
+            f"Current message:\n{msg}\n\nReply with your new commit message (or /cancel):"
+        )
+        return
+
+    if action == "yes":
+        context.user_data.pop("pending_commit", None)
+        context.user_data.pop("pending_commit_files", None)
+        context.user_data.pop("pending_commit_edit", None)
+        result = await asyncio.to_thread(_run_git_commit, msg)
+        out = security.redact_secrets((result.stdout or result.stderr or "").strip()) or "(No output)"
+        await query.edit_message_text(out[:3500])
 
 
 async def handle_push(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

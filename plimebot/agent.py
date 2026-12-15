@@ -179,3 +179,31 @@ def run_agent(prompt: str | list) -> str:
 
     msg = str(last_error) if last_error else "Unknown error"
     return f"All models failed. Last error: {msg[:400]}"
+
+
+def generate_commit_details(status_text: str, diff_text: str) -> tuple[str, str]:
+    """Return (plain_english_summary, commit_message) from git status and diff."""
+    prompt = (
+        "Summarize these git changes clearly for a developer on mobile, and propose a one-line commit message.\n"
+        "Respond in EXACTLY this format:\n"
+        "SUMMARY:\n"
+        "- <file_or_area>: <what changed in plain English>\n"
+        "MESSAGE:\n"
+        "<concise imperative commit message <= 72 chars, no quotes>\n\n"
+        f"Files:\n{status_text[:1500]}\n\n"
+        f"Diff:\n{diff_text[:6000]}"
+    )
+    candidates = [state.model] + [m for m in config.MODEL_PRIORITY if m != state.model]
+    for model_name in candidates:
+        try:
+            resp = client.models.generate_content(model=model_name, contents=prompt)
+            raw = (resp.text or "").strip()
+            if "MESSAGE:" in raw:
+                summary_part, msg_part = raw.split("MESSAGE:", 1)
+                summary = summary_part.replace("SUMMARY:", "").strip()[:1200]
+                msg = msg_part.strip().splitlines()[0].strip("`\"' ")[:100]
+                if msg:
+                    return (summary or "- Updated workspace files"), msg
+        except Exception:
+            continue
+    return ("- Updated workspace files", "Update workspace files")

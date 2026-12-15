@@ -95,8 +95,13 @@ async def handle_newproject_callback(update: Update, context: ContextTypes.DEFAU
 async def handle_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_user.id != config.ALLOWED_USER_ID:
         return
-    if context.user_data.pop("newproject", None):
-        await update.message.reply_text("New project wizard cancelled.")
+    cancelled = bool(
+        context.user_data.pop("newproject", None)
+        or context.user_data.pop("pending_commit", None)
+        or context.user_data.pop("pending_commit_edit", None)
+    )
+    if cancelled:
+        await update.message.reply_text("Cancelled.")
     else:
         await update.message.reply_text("Nothing to cancel.")
 
