@@ -1,4 +1,5 @@
 import asyncio
+import io
 import subprocess
 import time
 from collections import deque
@@ -8,7 +9,7 @@ from pyngrok import ngrok
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 
-from plimebot import agent, config, services
+from plimebot import agent, config, security, services, tools
 from plimebot.state import state
 
 
@@ -18,12 +19,21 @@ async def handle_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
     help_text = (
         "Antigravity Bridge Commands:\n\n"
-        "- Send any message: Ask Gemini to read/edit workspace code\n"
+        "- Send text or a screenshot: Ask Gemini to read/edit workspace code\n"
         "- /newproject: Wizard to create a new project from templates\n"
-        "- /workspace [num|name|path]: Tap a button or pass name/number/path to switch project\n"
+        "- /workspace [num|name|path]: Switch active project\n"
+        "- /model [name]: Switch Gemini model without restarting\n"
         "- /run <cmd>: Run a command with live ngrok log viewer\n"
         "- /preview <port> <cmd>: Start Web/Flutter dev server & get live UI link\n"
-        "- /apk [debug|release]: Build Flutter APK and send it here\n"
+        "- /r or /R (/hotrestart): Flutter hot reload / hot restart\n"
+        "- /apk [debug|release]: Build split-ABI Flutter APK and send it here\n"
+        "- /screenshot: Capture Android emulator/device screen via ADB\n"
+        "- /diff: Show uncommitted git diff in workspace\n"
+        "- /commit [msg]: Stage all and commit changes\n"
+        "- /push: Push current branch to remote\n"
+        "- /branch [name]: List branches or switch/create a branch\n"
+        "- /undo: Discard uncommitted git changes (with confirmation)\n"
+        "- /getfile <path>: Download a file from the workspace\n"
         "- /stop: Stop active command/preview and close ngrok\n"
         "- /status: Check laptop state, uptime, workspace, and active process\n"
         "- /logs [n]: View last n log lines (default 20)\n"
@@ -32,24 +42,36 @@ async def handle_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     await update.message.reply_text(help_text)
 
 
+def _list_subdirs(folder: Path) -> list[Path]:
+    if not folder.exists():
+        return []
+    return sorted(
+        [p for p in folder.iterdir() if p.is_dir() and not p.name.startswith(".")],
+        key=lambda p: p.name.lower(),
+    )
+
+
+def _build_workspace_browser(folder: Path) -> tuple[str, InlineKeyboardMarkup]:
+    subdirs = _list_subdirs(folder)
+    keyboard = [[InlineKeyboardButton(f"[Select This Folder] {folder.name or str(folder)}", callback_data="ws:pick")]]
+    if folder != config.PROJECTS_ROOT and folder.is_relative_to(config.PROJECTS_ROOT):
+        keyboard.append([InlineKeyboardButton(".. (Up)", callback_data="ws:up")])
+    for idx, sub in enumerate(subdirs[:20]):
+        marker = "[Active] " if sub.resolve() == state.workspace else ""
+        keyboard.append([InlineKeyboardButton(f"{marker}{sub.name}/", callback_data=f"ws:open:{idx}")])
+    text = f"Browsing: {folder}\nActive: {state.workspace}\n\nOpen a folder or tap Select:"
+    return text, InlineKeyboardMarkup(keyboard)
+
+
 async def handle_workspace(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_user.id != config.ALLOWED_USER_ID:
         return
 
     projects = services.get_workspaces()
-    if not projects:
-        await update.message.reply_text(f"No project folders found in {config.PROJECTS_ROOT}")
-        return
-
     if not context.args:
-        keyboard = []
-        for idx, proj in enumerate(projects):
-            label = f"[Active] {proj.name}" if proj.resolve() == state.workspace else proj.name
-            keyboard.append([InlineKeyboardButton(label, callback_data=f"ws:{idx}")])
-        await update.message.reply_text(
-            f"Select a project in {config.PROJECTS_ROOT}:",
-            reply_markup=InlineKeyboardMarkup(keyboard),
-        )
+        context.user_data["ws_browse"] = str(config.PROJECTS_ROOT)
+        text, markup = _build_workspace_browser(config.PROJECTS_ROOT)
+        await update.message.reply_text(text, reply_markup=markup)
         return
 
     if state.active_process and state.active_process.poll() is None:
@@ -88,7 +110,7 @@ async def handle_workspace(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
     config.logger.info("Switched workspace to: %s", state.workspace)
     await update.message.reply_text(
-        f"Switched workspace to: {state.workspace.name}\nPath: {state.workspace}\n(Chat memory reset for the new project.)"
+        f"Switched workspace to: {state.workspace.name}\nPath: {state.workspace}\n(Chat memory loaded/reset.)"
     )
 
 
@@ -98,31 +120,45 @@ async def handle_workspace_callback(update: Update, context: ContextTypes.DEFAUL
         return
 
     await query.answer()
-
-    if state.active_process and state.active_process.poll() is None:
-        await query.edit_message_text("Stop the running process (/stop) before switching workspaces.")
-        return
-
     data = query.data or ""
     if not data.startswith("ws:"):
         return
 
-    projects = services.get_workspaces()
-    try:
-        idx = int(data.split(":", 1)[1])
-        target = projects[idx].resolve()
-    except (ValueError, IndexError):
-        await query.edit_message_text("Project list changed. Send /workspace again.")
+    current = Path(context.user_data.get("ws_browse", str(config.PROJECTS_ROOT))).resolve()
+    if not current.is_relative_to(config.PROJECTS_ROOT):
+        current = config.PROJECTS_ROOT
+
+    if data == "ws:up":
+        parent = current.parent if current != config.PROJECTS_ROOT else config.PROJECTS_ROOT
+        context.user_data["ws_browse"] = str(parent)
+        text, markup = _build_workspace_browser(parent)
+        await query.edit_message_text(text, reply_markup=markup)
         return
 
-    async with state.chat_lock:
-        state.workspace = target
-        agent.reset_chat()
+    if data.startswith("ws:open:"):
+        subdirs = _list_subdirs(current)
+        try:
+            idx = int(data.split(":", 2)[2])
+            next_dir = subdirs[idx].resolve()
+        except (ValueError, IndexError):
+            await query.edit_message_text("Folder list changed. Send /workspace again.")
+            return
+        context.user_data["ws_browse"] = str(next_dir)
+        text, markup = _build_workspace_browser(next_dir)
+        await query.edit_message_text(text, reply_markup=markup)
+        return
 
-    config.logger.info("Switched workspace via button to: %s", state.workspace)
-    await query.edit_message_text(
-        f"Switched workspace to: {state.workspace.name}\nPath: {state.workspace}\n(Chat memory reset for the new project.)"
-    )
+    if data == "ws:pick":
+        if state.active_process and state.active_process.poll() is None:
+            await query.edit_message_text("Stop the running process (/stop) before switching workspaces.")
+            return
+        async with state.chat_lock:
+            state.workspace = current
+            agent.reset_chat()
+        config.logger.info("Switched workspace via browser to: %s", state.workspace)
+        await query.edit_message_text(
+            f"Switched workspace to: {state.workspace.name}\nPath: {state.workspace}\n(Chat memory loaded/reset.)"
+        )
 
 
 async def handle_run(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -143,7 +179,7 @@ async def handle_run(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     output_lines: list[str] = []
     server_state = {"cmd": cmd, "status": "Running..."}
     server, port = services.start_log_server(output_lines, server_state)
-    tunnel = ngrok.connect(port, "http")
+    tunnel = ngrok.connect(f"http://127.0.0.1:{port}", "http")
     state.active_tunnel_url = tunnel.public_url
     state.active_cmd_label = f"/run {cmd}"
 
@@ -191,28 +227,44 @@ async def handle_preview(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if update.effective_user.id != config.ALLOWED_USER_ID:
         return
 
-    if not context.args or len(context.args) < 2 or not context.args[0].isdigit():
+    args = context.args or []
+    name = None
+    if len(args) >= 3 and not args[0].isdigit() and args[1].isdigit():
+        name = args[0]
+        port = int(args[1])
+        cmd = " ".join(args[2:])
+    elif len(args) >= 2 and args[0].isdigit():
+        port = int(args[0])
+        cmd = " ".join(args[1:])
+        name = f"p{port}"
+    else:
         await update.message.reply_text(
-            "Usage: /preview <port> <command>\n"
-            "Web example: /preview 5173 npm run dev\n"
-            "Flutter example: /preview 8080 flutter run -d web-server --web-port 8080 --web-hostname 0.0.0.0"
+            "Usage: /preview [name] <port> <command>\n"
+            "Examples:\n"
+            "/preview 5173 npm run dev\n"
+            "/preview api 8000 uvicorn main:app --port 8000"
         )
         return
 
-    if state.active_process and state.active_process.poll() is None:
-        await update.message.reply_text("A process is already running. Send /stop first.")
+    if name in state.previews:
+        await update.message.reply_text(f"Preview '{name}' is already running. Send /stop {name} first.")
         return
 
-    port = int(context.args[0])
-    cmd = " ".join(context.args[1:])
-    config.logger.info("Starting preview on port %d: %s", port, cmd)
+    config.logger.info("Starting preview '%s' on port %d: %s", name, port, cmd)
 
-    url = services.start_preview_process(port, cmd, f"/preview {port} {cmd}")
+    try:
+        url = await asyncio.to_thread(
+            services.start_preview_process, port, cmd, f"/preview {name} {port}", name
+        )
+    except RuntimeError as exc:
+        await update.message.reply_text(str(exc))
+        return
 
     await update.message.reply_text(
-        f"Preview started on port {port}.\n"
+        f"Preview `{name}` started on port {port}.\n"
         f"Live UI: {url}\n"
-        f"(Give the dev server a few seconds to compile. Send /stop when done.)"
+        f"(Send `/stop {name}` or `/stop` when done.)",
+        parse_mode="Markdown",
     )
 
 
@@ -221,11 +273,15 @@ async def handle_apk(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         return
 
     mode = "release" if (context.args and context.args[0].lower() == "release") else "debug"
-    cmd = f"flutter build apk --{mode}"
-    apk_path = state.workspace / "build" / "app" / "outputs" / "flutter-apk" / f"app-{mode}.apk"
+    cmd = f"flutter build apk --{mode} --split-per-abi"
+    apk_dir = state.workspace / "build" / "app" / "outputs" / "flutter-apk"
+    split_apk = apk_dir / f"app-arm64-v8a-{mode}.apk"
+    fallback_apk = apk_dir / f"app-{mode}.apk"
 
-    config.logger.info("Building Flutter APK (%s)...", mode)
-    await update.message.reply_text(f"Building Flutter {mode} APK... This may take 1-3 minutes.")
+    config.logger.info("Building Flutter APK (%s, split-per-abi)...", mode)
+    await update.message.reply_text(
+        f"Building Flutter {mode} APK (arm64-v8a split)... This may take 1-3 minutes."
+    )
 
     def _build() -> subprocess.CompletedProcess:
         return subprocess.run(
@@ -237,6 +293,7 @@ async def handle_apk(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         )
 
     result = await asyncio.to_thread(_build)
+    apk_path = split_apk if split_apk.exists() else fallback_apk
     if result.returncode != 0 or not apk_path.exists():
         err = (result.stderr or result.stdout or "Build failed.")[-3000:]
         config.logger.error("APK build failed: %s", err)
@@ -266,7 +323,19 @@ async def handle_stop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if update.effective_user.id != config.ALLOWED_USER_ID:
         return
 
+    if context.args:
+        name = context.args[0].strip()
+        if services.stop_preview_by_name(name):
+            await update.message.reply_text(f"Stopped preview `{name}` and closed its ngrok tunnel.", parse_mode="Markdown")
+        else:
+            await update.message.reply_text(f"No active preview named '{name}'.")
+        return
+
     stopped_anything = False
+    for name in list(state.previews.keys()):
+        if services.stop_preview_by_name(name):
+            stopped_anything = True
+
     if state.active_process and state.active_process.poll() is None:
         services.kill_process_tree(state.active_process)
         state.active_process = None
@@ -278,8 +347,8 @@ async def handle_stop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
     state.active_cmd_label = None
     if stopped_anything:
-        config.logger.info("Stopped active process and closed ngrok via /stop.")
-        await update.message.reply_text("Process terminated and ngrok tunnel closed.")
+        config.logger.info("Stopped active process(es) and closed ngrok via /stop.")
+        await update.message.reply_text("Process(es) terminated and ngrok tunnel(s) closed.")
     else:
         await update.message.reply_text("No active process or tunnel is running.")
 
@@ -289,7 +358,7 @@ async def handle_reset(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         return
 
     async with state.chat_lock:
-        agent.reset_chat()
+        agent.reset_chat(clear_saved=True)
 
     config.logger.info("Chat session reset by user.")
     await update.message.reply_text("Chat memory cleared. Starting a fresh session.")
@@ -317,7 +386,7 @@ async def handle_logs(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if len(recent_lines) > 4000:
         recent_lines = recent_lines[-4000:]
 
-    await update.message.reply_text(recent_lines)
+    await update.message.reply_text(security.redact_secrets(recent_lines))
 
 
 async def handle_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -333,13 +402,314 @@ async def handle_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     )
     laptop_state = services.get_laptop_state()
 
+    previews_info = (
+        "\n".join(f"  - {k} (:{v['port']}): {v['url']}" for k, v in state.previews.items())
+        if state.previews
+        else "None"
+    )
     status_text = (
         f"Status: Online\n"
         f"Laptop: {laptop_state}\n"
-        f"Model: {config.MODEL}\n"
+        f"Model: {state.model}\n"
+        f"Safe Mode: {'ON' if state.safe_mode else 'OFF'}\n"
         f"Workspace: {state.workspace} ({workspace_ok})\n"
         f"Active Process: {running}\n"
-        f"Active Ngrok URL: {state.active_tunnel_url or 'None'}\n"
+        f"Active Previews:\n{previews_info}\n"
         f"Uptime: {uptime}"
     )
     await update.message.reply_text(status_text)
+
+
+PRESET_MODELS = config.MODEL_PRIORITY
+
+
+async def handle_model(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_user.id != config.ALLOWED_USER_ID:
+        return
+
+    if not context.args:
+        keyboard = []
+        for idx, name in enumerate(PRESET_MODELS):
+            label = f"[Active] {name}" if name == state.model else name
+            keyboard.append([InlineKeyboardButton(label, callback_data=f"mdl:{idx}")])
+        await update.message.reply_text(
+            f"Current model: {state.model}\nSelect a model or pass `/model <name>`:",
+            reply_markup=InlineKeyboardMarkup(keyboard),
+            parse_mode="Markdown",
+        )
+        return
+
+    new_model = context.args[0].strip()
+    async with state.chat_lock:
+        state.model = new_model
+        agent.clear_cooldowns()
+        agent.reset_chat()
+
+    config.logger.info("Switched model to: %s", state.model)
+    await update.message.reply_text(
+        f"Switched model to: {state.model}\n(Chat memory reset for the new model.)"
+    )
+
+
+async def handle_model_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if not query or update.effective_user.id != config.ALLOWED_USER_ID:
+        return
+
+    await query.answer()
+    data = query.data or ""
+    if not data.startswith("mdl:"):
+        return
+
+    try:
+        idx = int(data.split(":", 1)[1])
+        new_model = PRESET_MODELS[idx]
+    except (ValueError, IndexError):
+        await query.edit_message_text("Invalid model choice. Send /model again.")
+        return
+
+    async with state.chat_lock:
+        state.model = new_model
+        agent.clear_cooldowns()
+        agent.reset_chat()
+
+    config.logger.info("Switched model via button to: %s", state.model)
+    await query.edit_message_text(
+        f"Switched model to: {state.model}\n(Chat memory reset for the new model.)"
+    )
+
+
+async def handle_flutter_reload(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_user.id != config.ALLOWED_USER_ID:
+        return
+
+    text = (update.message.text or "").strip()
+    is_restart = text.startswith("/R") or text.lower().startswith("/hotrestart")
+    key = "R" if is_restart else "r"
+    label = "Hot restart" if is_restart else "Hot reload"
+    result = services.send_preview_input(key)
+    await update.message.reply_text(f"{label}: {result}")
+
+
+async def handle_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_user.id != config.ALLOWED_USER_ID:
+        return
+
+    await update.message.reply_text("Capturing Android device/emulator screen...")
+    try:
+        result = await asyncio.to_thread(
+            subprocess.run,
+            ["adb", "exec-out", "screencap", "-p"],
+            capture_output=True,
+            timeout=15,
+        )
+    except FileNotFoundError:
+        await update.message.reply_text("`adb` not found in PATH. Install Android platform-tools.")
+        return
+    except subprocess.TimeoutExpired:
+        await update.message.reply_text("Timed out waiting for `adb` screenshot.")
+        return
+
+    if result.returncode != 0 or not result.stdout:
+        err = (result.stderr or b"").decode("utf-8", errors="replace").strip() or "No device/emulator connected."
+        await update.message.reply_text(f"Screenshot failed: {err}")
+        return
+
+    await update.message.reply_photo(
+        photo=io.BytesIO(result.stdout),
+        caption="Android screen capture",
+    )
+
+
+async def handle_diff(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_user.id != config.ALLOWED_USER_ID:
+        return
+
+    result = await asyncio.to_thread(
+        subprocess.run,
+        "git diff --stat && git diff",
+        shell=True,
+        cwd=state.workspace,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    output = security.redact_secrets((result.stdout or result.stderr or "").strip())
+    if not output:
+        await update.message.reply_text("No uncommitted git changes in workspace.")
+        return
+    if len(output) > 3900:
+        output = output[:3900] + "\n... (truncated)"
+    await update.message.reply_text(output)
+
+
+async def handle_undo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_user.id != config.ALLOWED_USER_ID:
+        return
+
+    status = await asyncio.to_thread(
+        subprocess.run,
+        "git status --short",
+        shell=True,
+        cwd=state.workspace,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    summary = (status.stdout or "").strip()
+    if not summary:
+        await update.message.reply_text("Nothing to undo (working tree is clean).")
+        return
+
+    keyboard = [[
+        InlineKeyboardButton("Confirm Discard", callback_data="undo:confirm"),
+        InlineKeyboardButton("Cancel", callback_data="undo:cancel"),
+    ]]
+    await update.message.reply_text(
+        f"Discard uncommitted changes?\n\n{summary[:1500]}",
+        reply_markup=InlineKeyboardMarkup(keyboard),
+    )
+
+
+async def handle_undo_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if not query or update.effective_user.id != config.ALLOWED_USER_ID:
+        return
+
+    await query.answer()
+    if (query.data or "") == "undo:cancel":
+        await query.edit_message_text("Undo cancelled.")
+        return
+
+    result = await asyncio.to_thread(
+        subprocess.run,
+        "git checkout -- .",
+        shell=True,
+        cwd=state.workspace,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    if result.returncode == 0:
+        await query.edit_message_text("Reverted tracked file changes (`git checkout -- .`).")
+    else:
+        err = (result.stderr or result.stdout or "Undo failed.")[-1000:]
+        await query.edit_message_text(f"Undo failed:\n{err}")
+
+
+async def handle_getfile(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_user.id != config.ALLOWED_USER_ID:
+        return
+
+    if not context.args:
+        await update.message.reply_text("Usage: /getfile <relative_path>")
+        return
+
+    rel_path = " ".join(context.args).strip()
+    try:
+        target = tools.safe_path(rel_path)
+    except ValueError as exc:
+        await update.message.reply_text(str(exc))
+        return
+
+    if not target.is_file():
+        await update.message.reply_text(f"File not found: {rel_path}")
+        return
+
+    size = target.stat().st_size
+    if size > config.TELEGRAM_MAX_UPLOAD_BYTES:
+        await update.message.reply_text(
+            f"File is {size / (1024 * 1024):.1f} MB (exceeds Telegram's 50 MB limit)."
+        )
+        return
+
+    with target.open("rb") as f:
+        await update.message.reply_document(document=f, filename=target.name)
+
+
+async def handle_commit(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_user.id != config.ALLOWED_USER_ID:
+        return
+
+    msg = " ".join(context.args).strip() if context.args else "Update from Plimebot"
+
+    def _git_commit() -> subprocess.CompletedProcess:
+        add = subprocess.run(
+            ["git", "add", "-A"],
+            cwd=state.workspace,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if add.returncode != 0:
+            return add
+        return subprocess.run(
+            ["git", "commit", "-m", msg],
+            cwd=state.workspace,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+
+    result = await asyncio.to_thread(_git_commit)
+    out = (result.stdout or result.stderr or "").strip() or "(No output)"
+    await update.message.reply_text(out[:3500])
+
+
+async def handle_push(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_user.id != config.ALLOWED_USER_ID:
+        return
+
+    await update.message.reply_text("Pushing to remote...")
+    result = await asyncio.to_thread(
+        subprocess.run,
+        ["git", "push"],
+        cwd=state.workspace,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    out = (result.stdout or result.stderr or "").strip() or "Push complete."
+    await update.message.reply_text(out[:3500])
+
+
+async def handle_branch(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_user.id != config.ALLOWED_USER_ID:
+        return
+
+    if not context.args:
+        result = await asyncio.to_thread(
+            subprocess.run,
+            ["git", "branch"],
+            cwd=state.workspace,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        out = (result.stdout or result.stderr or "").strip() or "No branches found."
+        await update.message.reply_text(out[:3500])
+        return
+
+    name = context.args[0].strip()
+
+    def _switch_or_create() -> subprocess.CompletedProcess:
+        res = subprocess.run(
+            ["git", "checkout", name],
+            cwd=state.workspace,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if res.returncode == 0:
+            return res
+        return subprocess.run(
+            ["git", "checkout", "-b", name],
+            cwd=state.workspace,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+
+    result = await asyncio.to_thread(_switch_or_create)
+    out = (result.stdout or result.stderr or "").strip() or f"Switched to {name}"
+    await update.message.reply_text(out[:3500])

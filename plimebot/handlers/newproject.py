@@ -155,6 +155,9 @@ async def finish_newproject_wizard(
             await status_msg.edit_text(f"Failed to create project:\n{err}")
             return
 
+        if tpl_key == "react":
+            _configure_vite_ngrok(target)
+
     async with state.chat_lock:
         state.workspace = target
         agent.reset_chat()
@@ -165,3 +168,23 @@ async def finish_newproject_wizard(
         f"Switched workspace to: {state.workspace}\n"
         "(Chat memory reset for the new project. You can start coding now.)"
     )
+
+
+def _configure_vite_ngrok(project_dir: Path) -> None:
+    """Allow .ngrok-free.app in vite.config.js/ts if not already configured."""
+    for filename in ("vite.config.js", "vite.config.ts"):
+        cfg = project_dir / filename
+        if not cfg.exists():
+            continue
+        text = cfg.read_text(encoding="utf-8")
+        if "allowedHosts" in text:
+            return
+        updated = text.replace(
+            "defineConfig({",
+            "defineConfig({\n  server: { allowedHosts: ['.ngrok-free.app'] },",
+            1,
+        )
+        if updated != text:
+            cfg.write_text(updated, encoding="utf-8")
+            config.logger.info("Configured allowedHosts in %s", cfg)
+        return
