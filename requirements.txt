@@ -1,0 +1,4 @@
+python-dotenv
+google-genai
+pyngrok
+python-telegram-bot
