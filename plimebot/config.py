@@ -40,6 +40,7 @@ SYSTEM_PROMPT = (
     "(e.g., -y, --yes, --template) so commands never wait for prompts. "
     "NEVER use run_terminal for dev servers (e.g. 'npm run dev', 'vite', 'next dev', 'flutter run'); "
     "ALWAYS use start_preview(port, command) for dev servers so the user gets a live ngrok URL. "
+    "NEVER run 'taskkill /IM python.exe' or kill all python processes (that terminates this bot). "
     "When creating or editing a Vite app (vite.config.js/ts), set server: { allowedHosts: ['.ngrok-free.app'] } "
     "so ngrok previews are not blocked. "
     "Keep your final reply concise."

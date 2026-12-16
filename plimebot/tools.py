@@ -80,6 +80,8 @@ RISKY_PATTERNS = (
     "git clean -fd",
     "drop database",
     "drop table",
+    "taskkill",
+    "stop-process",
 )
 
 
@@ -90,6 +92,11 @@ def run_terminal(command: str) -> str:
     config.logger.info("Tool run_terminal(%s)", command)
     state.notify_progress(f"Running: {command[:60]}...")
     lower_cmd = command.lower()
+    if any(tok in lower_cmd for tok in ("taskkill", "stop-process")) and "python" in lower_cmd:
+        return (
+            "Blocked: Killing python.exe by image name would terminate Plimebot itself. "
+            "Use /stop or kill only a specific non-bot PID."
+        )
     if any(tok in lower_cmd for tok in ("run dev", "npm start", "vite", "next dev", "flutter run", "nodemon")):
         return (
             "Error: Do not run a dev server with run_terminal (it blocks until timeout). "
