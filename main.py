@@ -4,6 +4,7 @@ from telegram.ext import (
     CallbackQueryHandler,
     CommandHandler,
     MessageHandler,
+    PicklePersistence,
     filters,
 )
 from telegram.request import HTTPXRequest
@@ -100,9 +101,23 @@ from plimebot.handlers.workflow import (
 from plimebot.state import state
 
 
+def _notify_shutdown(message: str) -> None:
+    """Best-effort synchronous Telegram notification when the bot stops or crashes."""
+    try:
+        httpx.post(
+            f"https://api.telegram.org/bot{config.TELEGRAM_TOKEN}/sendMessage",
+            json={"chat_id": config.ALLOWED_USER_ID, "text": message},
+            timeout=5.0,
+        )
+    except Exception:
+        pass
+
+
 def main() -> None:
     config.configure_ngrok()
     config.logger.info("Gemini bridge active (%s). Watching: %s", state.model, state.workspace)
+    config.CHAT_HISTORY_DIR.mkdir(parents=True, exist_ok=True)
+    persistence = PicklePersistence(filepath=str(config.CHAT_HISTORY_DIR / "bot_state.pkl"))
     request = HTTPXRequest(
         connect_timeout=30.0,
         read_timeout=45.0,
@@ -113,6 +128,7 @@ def main() -> None:
     app = (
         ApplicationBuilder()
         .token(config.TELEGRAM_TOKEN)
+        .persistence(persistence)
         .request(request)
         .concurrent_updates(True)
         .post_init(post_init)
@@ -193,8 +209,13 @@ def main() -> None:
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     app.add_error_handler(handle_error)
+    crash_reason: str | None = None
     try:
         app.run_polling(bootstrap_retries=-1)
+    except Exception as exc:
+        crash_reason = f"{type(exc).__name__}: {str(exc)[:300]}"
+        config.logger.exception("Fatal bot error")
+        raise
     finally:
         for name in list(state.previews.keys()):
             services.stop_preview_by_name(name)
@@ -202,6 +223,10 @@ def main() -> None:
             services.kill_process_tree(state.active_process)
             state.active_process = None
         services.close_active_tunnel()
+        if crash_reason:
+            _notify_shutdown(f"Bot crashed and stopped: {crash_reason}")
+        else:
+            _notify_shutdown("Bot stopped (offline).")
 
 
 if __name__ == "__main__":
