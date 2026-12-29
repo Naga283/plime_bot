@@ -1,5 +1,7 @@
 # Plimebot (Antigravity Telegram Bridge)
 
+![Plimebot Banner](docs/banner.jpg)
+
 Desktop app and Telegram bot bridge for controlling your local coding workspace, Gemini AI agent, live dev previews, Flutter builds, Git, Docker, and Windows system tools remotely from anywhere.
 
 ## Desktop UI
@@ -12,7 +14,7 @@ Desktop app and Telegram bot bridge for controlling your local coding workspace,
 
 ## Option A: Quick Start with `plimebot.exe` (Recommended for End Users)
 
-1. Download `plimebot.exe` and place it in its own dedicated folder (for example, `C:\Plimebot\plimebot.exe`).
+1. Download `plimebot.exe` from the **Releases** page on GitHub (`Releases -> Assets -> plimebot.exe`) and place it in its own dedicated folder (for example, `C:\Plimebot\plimebot.exe`).
    - `.env`, `antigravity_bot.log`, and `.chat_history\` are saved automatically in that same folder.
 2. Double-click `plimebot.exe` to open the **Plimebot Desktop UI**.
 3. Go to the **Setup & Credentials** tab (or open **How to Get Keys** for direct links), enter your keys, and click **Save & Start Bot**.
@@ -201,3 +203,15 @@ logs - View recent bot log lines
 reset - Clear Gemini chat memory
 cancel - Cancel active wizard
 ```
+
+---
+
+## Contributing & Ideas
+
+Found a bug, built a cool workflow, or thought of an even crazier remote-control feature? **Contributions are always welcome!**
+
+- Fork the repo, create a branch, and open a Pull Request.
+- Have a wild idea or feature request? Open an Issue—if it makes coding from your phone faster, safer, or more fun, let's ship it.
+- If **Plimebot** saved you from walking back to your desk, drop a star on the repo!
+
+![Star Fork Build](docs/contributing.svg)
