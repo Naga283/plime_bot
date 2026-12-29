@@ -1,3 +1,5 @@
+import sys
+
 import httpx
 from telegram.ext import (
     ApplicationBuilder,
@@ -9,7 +11,7 @@ from telegram.ext import (
 )
 from telegram.request import HTTPXRequest
 
-from plimebot import config, services
+from plimebot import agent, config, services
 from plimebot.handlers.commands import (
     handle_apk,
     handle_branch,
@@ -103,6 +105,8 @@ from plimebot.state import state
 
 def _notify_shutdown(message: str) -> None:
     """Best-effort synchronous Telegram notification when the bot stops or crashes."""
+    if not config.TELEGRAM_TOKEN or not config.ALLOWED_USER_ID:
+        return
     try:
         httpx.post(
             f"https://api.telegram.org/bot{config.TELEGRAM_TOKEN}/sendMessage",
@@ -113,9 +117,7 @@ def _notify_shutdown(message: str) -> None:
         pass
 
 
-def main() -> None:
-    config.configure_ngrok()
-    config.logger.info("Gemini bridge active (%s). Watching: %s", state.model, state.workspace)
+def build_application():
     config.CHAT_HISTORY_DIR.mkdir(parents=True, exist_ok=True)
     persistence = PicklePersistence(filepath=str(config.CHAT_HISTORY_DIR / "bot_state.pkl"))
     request = HTTPXRequest(
@@ -209,6 +211,19 @@ def main() -> None:
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     app.add_error_handler(handle_error)
+    return app
+
+
+def run_cli() -> None:
+    missing = config.missing_required_keys()
+    if missing:
+        print(f"Missing required keys in {config.ENV_PATH}: {', '.join(missing)}")
+        sys.exit(1)
+
+    config.configure_ngrok()
+    agent.reset_chat()
+    config.logger.info("Gemini bridge active (%s). Watching: %s", state.model, state.workspace)
+    app = build_application()
     crash_reason: str | None = None
     try:
         app.run_polling(bootstrap_retries=-1)
@@ -227,6 +242,15 @@ def main() -> None:
             _notify_shutdown(f"Bot crashed and stopped: {crash_reason}")
         else:
             _notify_shutdown("Bot stopped (offline).")
+
+
+def main() -> None:
+    if "--cli" in sys.argv:
+        run_cli()
+        return
+    from plimebot.ui import PlimebotApp
+
+    PlimebotApp(build_application, _notify_shutdown).run()
 
 
 if __name__ == "__main__":

@@ -9,13 +9,27 @@ from google.genai import types
 from plimebot import config, tools
 from plimebot.state import state
 
-client = genai.Client(
-    api_key=config.GEMINI_API_KEY,
-    http_options=types.HttpOptions(
-        timeout=30_000,
-        retry_options=types.HttpRetryOptions(attempts=1),
-    ),
-)
+_client: genai.Client | None = None
+
+
+def get_client() -> genai.Client:
+    """Return a lazily initialized Gemini client using the current API key."""
+    global _client
+    if _client is None:
+        _client = genai.Client(
+            api_key=config.GEMINI_API_KEY,
+            http_options=types.HttpOptions(
+                timeout=30_000,
+                retry_options=types.HttpRetryOptions(attempts=1),
+            ),
+        )
+    return _client
+
+
+def reset_client() -> None:
+    """Clear cached client so updated API keys take effect."""
+    global _client
+    _client = None
 
 MAX_HISTORY_ITEMS = 40
 COOLDOWN_SECONDS = 300
@@ -72,7 +86,7 @@ def _chat_config() -> types.GenerateContentConfig:
 def create_chat(model: str | None = None, load_saved: bool = True):
     """Create a Gemini chat session bound to workspace tools."""
     history = _load_history() if load_saved else None
-    return client.chats.create(
+    return get_client().chats.create(
         model=model or state.model,
         config=_chat_config(),
         history=history,
@@ -86,9 +100,6 @@ def reset_chat(clear_saved: bool = False) -> None:
         if path.exists():
             path.unlink()
     state.chat_session = create_chat(load_saved=not clear_saved)
-
-
-state.chat_session = create_chat(load_saved=True)
 
 
 def _record_usage(model_name: str) -> None:
@@ -145,7 +156,7 @@ def run_agent(prompt: str | list) -> str:
             if model_name == state.model and state.chat_session is not None:
                 session = state.chat_session
             else:
-                session = client.chats.create(
+                session = get_client().chats.create(
                     model=model_name,
                     config=_chat_config(),
                     history=base_history,
@@ -155,7 +166,7 @@ def run_agent(prompt: str | list) -> str:
             if model_name == state.model:
                 state.chat_session = session
             else:
-                state.chat_session = client.chats.create(
+                state.chat_session = get_client().chats.create(
                     model=state.model,
                     config=_chat_config(),
                     history=session.get_history(),
@@ -196,7 +207,7 @@ def generate_commit_details(status_text: str, diff_text: str) -> tuple[str, str]
     candidates = [state.model] + [m for m in config.MODEL_PRIORITY if m != state.model]
     for model_name in candidates:
         try:
-            resp = client.models.generate_content(model=model_name, contents=prompt)
+            resp = get_client().models.generate_content(model=model_name, contents=prompt)
             raw = (resp.text or "").strip()
             if "MESSAGE:" in raw:
                 summary_part, msg_part = raw.split("MESSAGE:", 1)
